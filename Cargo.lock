@@ -10,7 +10,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "lan-audio-obs"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "lan-audio-proto",
  "windows-sys",
@@ -18,11 +18,11 @@ dependencies = [
 
 [[package]]
 name = "lan-audio-proto"
-version = "0.1.0"
+version = "1.1.0"
 
 [[package]]
 name = "lan-audio-sender"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "lan-audio-proto",
  "serde",

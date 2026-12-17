@@ -5,12 +5,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const GITHUB_REPO: &str = "puripong1st/ZeroLagAudio";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FilterMode {
-    /// Capture all desktop/game audio EXCEPT apps in `blocked_apps`.
     Blacklist,
-    /// Capture ONLY apps in `allowed_apps`.
     Whitelist,
 }
 
@@ -27,7 +28,7 @@ pub struct AppConfig {
     pub game_enabled: bool,
     pub game_volume: f32,
     pub mic_enabled: bool,
-    pub mic_device_id: String, // empty = Windows Default Microphone
+    pub mic_device_id: String,
     pub mic_gain_db: f32,
     pub fec_enabled: bool,
     pub auto_start: bool,
@@ -94,6 +95,31 @@ pub struct MicDeviceInfo {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateInfo {
+    pub state: String, // "idle" | "checking" | "up_to_date" | "available" | "error"
+    pub current_version: String,
+    pub latest_version: String,
+    pub release_url: String,
+    pub download_url: String,
+    pub notes_preview: String,
+    pub message: String,
+}
+
+impl Default for UpdateInfo {
+    fn default() -> Self {
+        Self {
+            state: "idle".to_string(),
+            current_version: format!("v{APP_VERSION}"),
+            latest_version: String::new(),
+            release_url: format!("https://github.com/{GITHUB_REPO}/releases/latest"),
+            download_url: String::new(),
+            notes_preview: String::new(),
+            message: "ยังไม่ได้ตรวจสอบอัปเดต".to_string(),
+        }
+    }
+}
+
 pub struct SharedState {
     pub config: Mutex<AppConfig>,
     pub apps: Mutex<Vec<AudioAppInfo>>,
@@ -102,10 +128,13 @@ pub struct SharedState {
     pub config_dirty: AtomicBool,
     pub game_packets_sent: AtomicU64,
     pub mic_packets_sent: AtomicU64,
-    pub game_peak_bits: AtomicU32, // f32 bits [0.0..1.0]
-    pub mic_peak_bits: AtomicU32,  // f32 bits [0.0..1.0]
+    pub game_peak_bits: AtomicU32,
+    pub mic_peak_bits: AtomicU32,
     pub status_text: Mutex<String>,
     pub capture_mode_text: Mutex<String>,
+    pub obs_peer_text: Mutex<String>,
+    pub last_error: Mutex<String>,
+    pub update_info: Mutex<UpdateInfo>,
 }
 
 impl SharedState {
@@ -122,6 +151,9 @@ impl SharedState {
             mic_peak_bits: AtomicU32::new(0),
             status_text: Mutex::new("Ready (Stopped)".to_string()),
             capture_mode_text: Mutex::new("Idle".to_string()),
+            obs_peer_text: Mutex::new("Waiting for OBS heartbeat...".to_string()),
+            last_error: Mutex::new(String::new()),
+            update_info: Mutex::new(UpdateInfo::default()),
         })
     }
 
@@ -133,6 +165,18 @@ impl SharedState {
 
     pub fn set_capture_mode(&self, msg: impl Into<String>) {
         if let Ok(mut s) = self.capture_mode_text.lock() {
+            *s = msg.into();
+        }
+    }
+
+    pub fn set_obs_peer(&self, msg: impl Into<String>) {
+        if let Ok(mut s) = self.obs_peer_text.lock() {
+            *s = msg.into();
+        }
+    }
+
+    pub fn set_last_error(&self, msg: impl Into<String>) {
+        if let Ok(mut s) = self.last_error.lock() {
             *s = msg.into();
         }
     }

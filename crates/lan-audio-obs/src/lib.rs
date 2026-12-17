@@ -1,23 +1,20 @@
-//! Native OBS Studio 30–33 Audio Source Plugin written in pure Rust.
-//! Receives ultra-low-latency 48 kHz PCM + XOR-2 FEC audio packets over LAN UDP
-//! directly into OBS's internal audio mixer (zero virtual audio cables, zero resampling).
+//! Native OBS Studio 30–33+ Audio Source Plugin written in pure Rust (v1.1.0).
+//! - Receives ultra-low-latency 48 kHz 16-bit PCM + XOR-2 FEC audio packets over LAN UDP
+//! - Sends periodic 8-byte outbound "LAUH" UDP heartbeats to Gaming PC so Windows Public
+//!   Firewall automatically permits return audio packets (same stateful punch-through as Moonlight)
 
 use lan_audio_proto::{
-    JitterFecReceiver, PacketHeader, DEFAULT_GAME_PORT, FRAME_SAMPLES, HEADER_SIZE, SAMPLE_RATE,
+    encode_hello, JitterFecReceiver, PacketHeader, DEFAULT_GAME_PORT, HEADER_SIZE, SAMPLE_RATE,
 };
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_void, CStr};
 use std::mem::size_of;
 use std::net::UdpSocket;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-
-// ============================================================================
-// OBS C ABI Definitions (verified against OBS Studio 33.0.3 obs.dll)
-// ============================================================================
 
 const OBS_SOURCE_TYPE_INPUT: u32 = 0;
 const OBS_SOURCE_AUDIO: u32 = 1 << 1;
@@ -25,6 +22,7 @@ const OBS_ICON_TYPE_AUDIO_OUTPUT: u32 = 5;
 
 const OBS_COMBO_TYPE_LIST: i32 = 2;
 const OBS_COMBO_FORMAT_INT: i32 = 1;
+const OBS_TEXT_DEFAULT: i32 = 0;
 
 const AUDIO_FORMAT_16BIT: u32 = 2;
 const SPEAKERS_MONO: u32 = 1;
@@ -95,12 +93,16 @@ struct ObsApi {
     obs_properties_create: unsafe extern "C" fn() -> *mut c_void,
     obs_properties_add_int:
         unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, i32, i32, i32) -> *mut c_void,
+    obs_properties_add_text:
+        unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, i32) -> *mut c_void,
     obs_properties_add_list:
         unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, i32, i32) -> *mut c_void,
     obs_property_list_add_int:
         unsafe extern "C" fn(*mut c_void, *const c_char, i64) -> usize,
     obs_data_set_default_int: unsafe extern "C" fn(*mut c_void, *const c_char, i64),
+    obs_data_set_default_string: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char),
     obs_data_get_int: unsafe extern "C" fn(*mut c_void, *const c_char) -> i64,
+    obs_data_get_string: unsafe extern "C" fn(*mut c_void, *const c_char) -> *const c_char,
     os_gettime_ns: unsafe extern "C" fn() -> u64,
     blog: unsafe extern "C" fn(i32, *const c_char, ...),
 }
@@ -125,10 +127,13 @@ unsafe fn init_obs_api() -> bool {
     let Some(obs_source_output_audio) = resolve_sym(hmod, b"obs_source_output_audio\0") else { return false };
     let Some(obs_properties_create) = resolve_sym(hmod, b"obs_properties_create\0") else { return false };
     let Some(obs_properties_add_int) = resolve_sym(hmod, b"obs_properties_add_int\0") else { return false };
+    let Some(obs_properties_add_text) = resolve_sym(hmod, b"obs_properties_add_text\0") else { return false };
     let Some(obs_properties_add_list) = resolve_sym(hmod, b"obs_properties_add_list\0") else { return false };
     let Some(obs_property_list_add_int) = resolve_sym(hmod, b"obs_property_list_add_int\0") else { return false };
     let Some(obs_data_set_default_int) = resolve_sym(hmod, b"obs_data_set_default_int\0") else { return false };
+    let Some(obs_data_set_default_string) = resolve_sym(hmod, b"obs_data_set_default_string\0") else { return false };
     let Some(obs_data_get_int) = resolve_sym(hmod, b"obs_data_get_int\0") else { return false };
+    let Some(obs_data_get_string) = resolve_sym(hmod, b"obs_data_get_string\0") else { return false };
     let Some(os_gettime_ns) = resolve_sym(hmod, b"os_gettime_ns\0") else { return false };
     let Some(blog) = resolve_sym(hmod, b"blog\0") else { return false };
 
@@ -137,25 +142,25 @@ unsafe fn init_obs_api() -> bool {
         obs_source_output_audio,
         obs_properties_create,
         obs_properties_add_int,
+        obs_properties_add_text,
         obs_properties_add_list,
         obs_property_list_add_int,
         obs_data_set_default_int,
+        obs_data_set_default_string,
         obs_data_get_int,
+        obs_data_get_string,
         os_gettime_ns,
         blog,
     });
     true
 }
 
-// ============================================================================
-// Source Instance & Zero-Lag UDP+FEC Receiver Thread
-// ============================================================================
-
 struct SourceShared {
     stop: AtomicBool,
     port: AtomicU16,
     channel_filter: AtomicI64,
     jitter_ms: AtomicU32,
+    sender_ip: Mutex<String>,
     rebind_needed: AtomicBool,
 }
 
@@ -167,6 +172,12 @@ struct ReceiverSource {
 struct ObsSourcePtr(*mut c_void);
 unsafe impl Send for ObsSourcePtr {}
 
+fn bind_udp(port: u16) -> Option<UdpSocket> {
+    let s = UdpSocket::bind(("0.0.0.0", port)).ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_millis(10)));
+    Some(s)
+}
+
 fn run_receiver_thread(source_ptr: ObsSourcePtr, shared: Arc<SourceShared>) {
     let Some(api) = OBS_API.get() else { return };
     let mut current_port = shared.port.load(Ordering::Relaxed);
@@ -176,6 +187,8 @@ fn run_receiver_thread(source_ptr: ObsSourcePtr, shared: Arc<SourceShared>) {
     let mut latest_seq: u32 = 0;
     let mut audio_ts_ns: u64 = 0;
     let mut has_ts = false;
+    let mut logged_active = false;
+    let mut last_hello = Instant::now() - Duration::from_secs(5);
 
     while !shared.stop.load(Ordering::Relaxed) {
         if shared.rebind_needed.swap(false, Ordering::Relaxed) {
@@ -186,7 +199,9 @@ fn run_receiver_thread(source_ptr: ObsSourcePtr, shared: Arc<SourceShared>) {
                 sock = bind_udp(current_port);
                 jitter.reset();
                 has_ts = false;
+                logged_active = false;
             }
+            last_hello = Instant::now() - Duration::from_secs(5);
         }
 
         let Some(ref s) = sock else {
@@ -194,6 +209,19 @@ fn run_receiver_thread(source_ptr: ObsSourcePtr, shared: Arc<SourceShared>) {
             sock = bind_udp(current_port);
             continue;
         };
+
+        // Send periodic 8-byte outbound UDP heartbeat to Gaming PC so Windows Public
+        // Firewall automatically allows return audio packets (Moonlight-style punch-through)
+        if last_hello.elapsed() >= Duration::from_secs(1) {
+            last_hello = Instant::now();
+            let ip = shared.sender_ip.lock().unwrap().trim().to_string();
+            if !ip.is_empty() {
+                let ch = shared.channel_filter.load(Ordering::Relaxed);
+                let sid = if ch == 1 || current_port == 48101 { 1u8 } else { 0u8 };
+                let hello = encode_hello(sid);
+                let _ = s.send_to(&hello, format!("{ip}:{current_port}"));
+            }
+        }
 
         match s.recv(&mut buf) {
             Ok(n) if n > HEADER_SIZE => {
@@ -204,13 +232,26 @@ fn run_receiver_thread(source_ptr: ObsSourcePtr, shared: Arc<SourceShared>) {
                 if filter >= 0 && hdr.stream_id as i64 != filter {
                     continue;
                 }
+                if !logged_active {
+                    logged_active = true;
+                    unsafe {
+                        (api.blog)(
+                            LOG_INFO,
+                            b"[ZeroLagAudio] Port %u receiving live audio (%u Hz, %u ch)\0".as_ptr()
+                                as *const c_char,
+                            current_port as u32,
+                            hdr.sample_rate,
+                            hdr.channels as u32,
+                        );
+                    }
+                }
+
                 let payload = &buf[HEADER_SIZE..n];
                 jitter.push_packet(hdr, payload);
                 if hdr.flags == lan_audio_proto::FLAG_PCM {
                     latest_seq = hdr.seq;
                 }
 
-                // Drain any ready sequential frames directly into OBS mixer
                 while let Some((channels, pcm_bytes)) = jitter.pop_frame(latest_seq) {
                     let bytes_per_frame = (channels as usize) * 2;
                     if bytes_per_frame == 0 || pcm_bytes.len() < bytes_per_frame {
@@ -248,22 +289,17 @@ fn run_receiver_thread(source_ptr: ObsSourcePtr, shared: Arc<SourceShared>) {
                     }
                 }
             }
-            _ => {
-                // Socket read timeout (10 ms) — loop cleanly to check stop/rebind flags
-            }
+            _ => {}
         }
     }
 }
 
-fn bind_udp(port: u16) -> Option<UdpSocket> {
-    let s = UdpSocket::bind(("0.0.0.0", port)).ok()?;
-    let _ = s.set_read_timeout(Some(Duration::from_millis(10)));
-    Some(s)
+unsafe fn read_c_string(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    CStr::from_ptr(ptr).to_string_lossy().into_owned()
 }
-
-// ============================================================================
-// OBS Source Callbacks
-// ============================================================================
 
 unsafe extern "C" fn source_get_name(_type_data: *mut c_void) -> *const c_char {
     b"ZeroLag Audio Receiver (Rust)\0".as_ptr() as *const c_char
@@ -271,6 +307,11 @@ unsafe extern "C" fn source_get_name(_type_data: *mut c_void) -> *const c_char {
 
 unsafe extern "C" fn source_get_defaults(settings: *mut c_void) {
     if let Some(api) = OBS_API.get() {
+        (api.obs_data_set_default_string)(
+            settings,
+            b"sender_ip\0".as_ptr() as *const c_char,
+            b"192.168.1.39\0".as_ptr() as *const c_char,
+        );
         (api.obs_data_set_default_int)(
             settings,
             b"udp_port\0".as_ptr() as *const c_char,
@@ -294,6 +335,12 @@ unsafe extern "C" fn source_get_properties(_data: *mut c_void) -> *mut c_void {
         return ptr::null_mut();
     };
     let props = (api.obs_properties_create)();
+    (api.obs_properties_add_text)(
+        props,
+        b"sender_ip\0".as_ptr() as *const c_char,
+        b"Gaming PC IP (Auto Firewall Punch, e.g. 192.168.1.39)\0".as_ptr() as *const c_char,
+        OBS_TEXT_DEFAULT,
+    );
     (api.obs_properties_add_int)(
         props,
         b"udp_port\0".as_ptr() as *const c_char,
@@ -309,10 +356,21 @@ unsafe extern "C" fn source_get_properties(_data: *mut c_void) -> *mut c_void {
         OBS_COMBO_TYPE_LIST,
         OBS_COMBO_FORMAT_INT,
     );
-    (api.obs_property_list_add_int)(ch_list, b"Auto (Match UDP Port)\0".as_ptr() as *const c_char, -1);
-    (api.obs_property_list_add_int)(ch_list, b"Game / Desktop Audio (0)\0".as_ptr() as *const c_char, 0);
-    (api.obs_property_list_add_int)(ch_list, b"Gaming PC Mic (1)\0".as_ptr() as *const c_char, 1);
-
+    (api.obs_property_list_add_int)(
+        ch_list,
+        b"Auto (Match UDP Port)\0".as_ptr() as *const c_char,
+        -1,
+    );
+    (api.obs_property_list_add_int)(
+        ch_list,
+        b"Game / Desktop Audio (0)\0".as_ptr() as *const c_char,
+        0,
+    );
+    (api.obs_property_list_add_int)(
+        ch_list,
+        b"Gaming PC Mic (1)\0".as_ptr() as *const c_char,
+        1,
+    );
     (api.obs_properties_add_int)(
         props,
         b"jitter_ms\0".as_ptr() as *const c_char,
@@ -328,6 +386,10 @@ unsafe extern "C" fn source_create(settings: *mut c_void, source: *mut c_void) -
     let Some(api) = OBS_API.get() else {
         return ptr::null_mut();
     };
+    let sender_ip = read_c_string((api.obs_data_get_string)(
+        settings,
+        b"sender_ip\0".as_ptr() as *const c_char,
+    ));
     let port = (api.obs_data_get_int)(settings, b"udp_port\0".as_ptr() as *const c_char)
         .clamp(1024, 65535) as u16;
     let channel_filter =
@@ -340,6 +402,7 @@ unsafe extern "C" fn source_create(settings: *mut c_void, source: *mut c_void) -
         port: AtomicU16::new(port),
         channel_filter: AtomicI64::new(channel_filter),
         jitter_ms: AtomicU32::new(jitter_ms),
+        sender_ip: Mutex::new(sender_ip),
         rebind_needed: AtomicBool::new(false),
     });
 
@@ -362,6 +425,10 @@ unsafe extern "C" fn source_update(data: *mut c_void, settings: *mut c_void) {
     }
     let Some(api) = OBS_API.get() else { return };
     let src = &*(data as *const ReceiverSource);
+    let sender_ip = read_c_string((api.obs_data_get_string)(
+        settings,
+        b"sender_ip\0".as_ptr() as *const c_char,
+    ));
     let port = (api.obs_data_get_int)(settings, b"udp_port\0".as_ptr() as *const c_char)
         .clamp(1024, 65535) as u16;
     let channel_filter =
@@ -369,6 +436,9 @@ unsafe extern "C" fn source_update(data: *mut c_void, settings: *mut c_void) {
     let jitter_ms = (api.obs_data_get_int)(settings, b"jitter_ms\0".as_ptr() as *const c_char)
         .clamp(5, 50) as u32;
 
+    if let Ok(mut ip) = src.shared.sender_ip.lock() {
+        *ip = sender_ip;
+    }
     src.shared.port.store(port, Ordering::Relaxed);
     src.shared.channel_filter.store(channel_filter, Ordering::Relaxed);
     src.shared.jitter_ms.store(jitter_ms, Ordering::Relaxed);
@@ -386,10 +456,6 @@ unsafe extern "C" fn source_destroy(data: *mut c_void) {
     }
 }
 
-// ============================================================================
-// Required OBS Module Entrypoints
-// ============================================================================
-
 #[no_mangle]
 pub unsafe extern "C" fn obs_module_set_pointer(module: *mut c_void) {
     OBS_MODULE_PTR = module;
@@ -397,18 +463,17 @@ pub unsafe extern "C" fn obs_module_set_pointer(module: *mut c_void) {
 
 #[no_mangle]
 pub extern "C" fn obs_module_ver() -> u32 {
-    // OBS API 31.0.0 — fully compatible with OBS Studio 31, 32, and 33.x
     (31 << 24) | (0 << 16) | 0
 }
 
 #[no_mangle]
 pub extern "C" fn obs_module_name() -> *const c_char {
-    b"ZeroLagAudio Receiver\0".as_ptr() as *const c_char
+    b"ZeroLagAudio Receiver v1.1.0\0".as_ptr() as *const c_char
 }
 
 #[no_mangle]
 pub extern "C" fn obs_module_description() -> *const c_char {
-    b"Ultra-low-latency Rust LAN Audio Receiver with Per-App & Mic separation\0".as_ptr()
+    b"Ultra-low-latency Rust LAN Audio Receiver with Per-App & Mic separation (v1.1.0)\0".as_ptr()
         as *const c_char
 }
 
@@ -466,10 +531,9 @@ pub unsafe extern "C" fn obs_module_load() -> bool {
     (api.obs_register_source_s)(&info, size_of::<ObsSourceInfo>());
     (api.blog)(
         LOG_INFO,
-        b"[ZeroLagAudio] Rust OBS Audio Receiver plugin loaded (48kHz 5ms PCM + XOR-FEC)\0".as_ptr()
-            as *const c_char,
+        b"[ZeroLagAudio] v1.1.0 Rust OBS Audio Receiver loaded (48kHz 5ms PCM + XOR-FEC + Handshake)\0"
+            .as_ptr() as *const c_char,
     );
-    let _ = FRAME_SAMPLES;
     true
 }
 

@@ -5,6 +5,8 @@
 //! Mono payload:   240 * 1 * 2 = 480 bytes (+ 16-byte header = 496 bytes).
 
 pub const MAGIC: [u8; 4] = *b"LAU1";
+pub const HELLO_MAGIC: [u8; 4] = *b"LAUH";
+pub const HELLO_SIZE: usize = 8;
 pub const HEADER_SIZE: usize = 16;
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const FRAME_SAMPLES: usize = 240; // 5.0 ms @ 48 kHz
@@ -18,6 +20,28 @@ pub const FLAG_XOR_PARITY: u8 = 1;
 pub const DEFAULT_GAME_PORT: u16 = 48100;
 pub const DEFAULT_MIC_PORT: u16 = 48101;
 pub const DEFAULT_WEB_PORT: u16 = 48180;
+
+/// Build an 8-byte OBS -> Sender UDP heartbeat ("LAUH" + stream_id + reserved)
+/// Sending this outbound packet from OBS punches through Windows Public Firewall
+/// automatically (just like Moonlight) and lets the Sender auto-detect the OBS PC IP.
+#[inline]
+pub fn encode_hello(stream_id: u8) -> [u8; HELLO_SIZE] {
+    [
+        HELLO_MAGIC[0],
+        HELLO_MAGIC[1],
+        HELLO_MAGIC[2],
+        HELLO_MAGIC[3],
+        stream_id,
+        0,
+        0,
+        0,
+    ]
+}
+
+#[inline]
+pub fn is_hello_packet(buf: &[u8]) -> bool {
+    buf.len() >= 4 && buf[0..4] == HELLO_MAGIC
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacketHeader {

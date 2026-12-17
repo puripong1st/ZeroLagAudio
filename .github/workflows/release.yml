@@ -31,7 +31,7 @@ jobs:
           Copy-Item target/release/lan_audio_obs.dll dist/lan-audio-obs.dll
           Copy-Item dist/ZeroLagSender.exe bundle/ZeroLagSender.exe
           Copy-Item dist/lan-audio-obs.dll bundle/lan-audio-obs.dll
-          Copy-Item Install-OBS-Plugin.bat, Allow-Firewall-OBS-Laptop.bat, Allow-Firewall-GamingPC.bat, README.md, LICENSE bundle/
+          Copy-Item Install-OBS-Plugin.bat, Allow-Firewall-OBS-Laptop.bat, Allow-Firewall-GamingPC.bat, README.md, LICENSE, docs/MOONLIGHT-GUIDE.md bundle/
           Compress-Archive -Path bundle/* -DestinationPath "dist/ZeroLagAudio-$tag-Windows-x64.zip" -Force
 
       - name: Upload GitHub Release Assets

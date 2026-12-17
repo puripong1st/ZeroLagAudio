@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 420" width="1280" height="420">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070b14"/>
+      <stop offset="50%" stop-color="#0c1324"/>
+      <stop offset="100%" stop-color="#070d16"/>
+    </linearGradient>
+    <radialGradient id="glowL" cx="22%" cy="50%" r="36%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
+      <stop offset="60%" stop-color="#38bdf8" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowR" cx="82%" cy="48%" r="40%">
+      <stop offset="0%" stop-color="#22c55e" stop-opacity="0.22"/>
+      <stop offset="65%" stop-color="#22c55e" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#22c55e"/>
+    </linearGradient>
+    <linearGradient id="waveLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0"/>
+      <stop offset="20%" stop-color="#38bdf8" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#22c55e" stop-opacity="0.7"/>
+      <stop offset="80%" stop-color="#38bdf8" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="#22c55e" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="iconRim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.8"/>
+      <stop offset="100%" stop-color="#22c55e" stop-opacity="0.8"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1e293b" stroke-width="0.8" opacity="0.35"/>
+    </pattern>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="6" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect width="1280" height="420" rx="24" fill="url(#bg)"/>
+  <rect width="1280" height="420" rx="24" fill="url(#grid)"/>
+  <rect width="1280" height="420" rx="24" fill="url(#glowL)"/>
+  <rect width="1280" height="420" rx="24" fill="url(#glowR)"/>
+  <rect x="2" y="2" width="1276" height="416" rx="22" fill="none" stroke="#1e3a5f" stroke-width="2" opacity="0.7"/>
+
+  <!-- Background Audio Pulse Waveform -->
+  <path d="M 0 330 Q 120 330 180 330 L 240 330 L 265 292 L 290 364 L 318 265 L 348 378 L 378 308 L 402 330 L 680 330 L 710 302 L 736 355 L 764 278 L 792 372 L 820 296 L 846 330 L 1060 330 L 1082 310 L 1106 348 L 1130 330 L 1280 330"
+        fill="none" stroke="url(#waveLine)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow)"/>
+
+  <!-- Left Emblem Card -->
+  <g transform="translate(96, 98)">
+    <rect x="0" y="0" width="224" height="224" rx="52" fill="#09101d" stroke="url(#iconRim)" stroke-width="4"/>
+    <rect x="14" y="14" width="196" height="196" rx="40" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+    <!-- Left Bars -->
+    <g filter="url(#glow)">
+      <rect x="32" y="92" width="12" height="40" rx="6" fill="#38bdf8" opacity="0.85"/>
+      <rect x="52" y="68" width="13" height="88" rx="6.5" fill="#38bdf8"/>
+      <rect x="73" y="84" width="12" height="56" rx="6" fill="#38bdf8" opacity="0.9"/>
+      <!-- Right Bars -->
+      <rect x="139" y="84" width="12" height="56" rx="6" fill="#22c55e" opacity="0.9"/>
+      <rect x="159" y="68" width="13" height="88" rx="6.5" fill="#22c55e"/>
+      <rect x="180" y="92" width="12" height="40" rx="6" fill="#22c55e" opacity="0.85"/>
+      <!-- Center Lightning Bolt -->
+      <path d="M130 32 L84 120 L112 120 L95 192 L147 101 L117 101 Z"
+            fill="url(#accent)" stroke="#e0f2fe" stroke-width="2.2" stroke-linejoin="round"/>
+    </g>
+  </g>
+
+  <!-- Title & Subtitle -->
+  <g transform="translate(366, 152)">
+    <text x="0" y="0" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="74" font-weight="800" letter-spacing="-1.5">
+      <tspan fill="url(#accent)">ZeroLag</tspan><tspan fill="#f8fafc">Audio</tspan>
+    </text>
+    <text x="2" y="42" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="21" font-weight="600" fill="#94a3b8" letter-spacing="1.8">
+      RUST DUAL-PC LAN AUDIO BRIDGE &amp; NATIVE OBS PLUGIN
+    </text>
+    <text x="2" y="76" font-family="Segoe UI, system-ui, sans-serif" font-size="18" fill="#cbd5e1">
+      Per-App WASAPI Exclusion • Dedicated Mic Track • Zero Virtual Cables • Auto-Update
+    </text>
+
+    <!-- Feature Pills -->
+    <g transform="translate(0, 102)">
+      <rect x="0" y="0" width="166" height="34" rx="17" fill="#0f1b2e" stroke="#254266" stroke-width="1.5"/>
+      <text x="83" y="22" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="13.5" font-weight="700" fill="#7dd3fc">⚡ 5 ms Raw PCM</text>
+
+      <rect x="180" y="0" width="182" height="34" rx="17" fill="#0f1b2e" stroke="#254266" stroke-width="1.5"/>
+      <text x="271" y="22" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="13.5" font-weight="700" fill="#86efac">🔇 Per-App Exclude</text>
+
+      <rect x="376" y="0" width="160" height="34" rx="17" fill="#0f1b2e" stroke="#254266" stroke-width="1.5"/>
+      <text x="456" y="22" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="13.5" font-weight="700" fill="#fde68a">🛡️ XOR-2 Wi-Fi FEC</text>
+
+      <rect x="550" y="0" width="176" height="34" rx="17" fill="#0f1b2e" stroke="#254266" stroke-width="1.5"/>
+      <text x="638" y="22" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="13.5" font-weight="700" fill="#e2e8f0">🎛️ OBS 30–33+ Native</text>
+    </g>
+  </g>
+</svg>

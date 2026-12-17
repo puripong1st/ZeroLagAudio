@@ -1,11 +1,11 @@
 use crate::config::{AudioAppInfo, FilterMode, MicDeviceInfo, SharedState};
 use lan_audio_proto::{
-    encode_pcm_packet, encode_xor_parity, FRAME_SAMPLES, HEADER_SIZE, SAMPLE_RATE, STREAM_GAME,
-    STREAM_MIC,
+    encode_pcm_packet, encode_xor_parity, is_hello_packet, FRAME_SAMPLES, HEADER_SIZE, SAMPLE_RATE,
+    STREAM_GAME, STREAM_MIC,
 };
 use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -15,20 +15,21 @@ use windows::core::{implement, w, Interface, HSTRING, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+    eCapture, eConsole, eRender, ActivateAudioInterfaceAsync, AudioSessionStateActive,
+    AudioSessionStateExpired, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
     IAudioCaptureClient, IAudioClient, IAudioSessionControl2, IAudioSessionManager2,
-    IMMDeviceEnumerator, MMDeviceEnumerator, AudioSessionStateActive, AudioSessionStateExpired,
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
-    AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, DEVICE_STATE_ACTIVE,
-    PROCESS_LOOPBACK_MODE, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    DEVICE_STATE_ACTIVE, PROCESS_LOOPBACK_MODE, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-    WAVEFORMATEX,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
+const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject,
     IAgileObject_Impl, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
@@ -39,7 +40,6 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-// Raw WinMM timer precision (1 ms) for rock-solid 5 ms UDP packet pacing
 #[link(name = "winmm")]
 extern "system" {
     fn timeBeginPeriod(uperiod: u32) -> u32;
@@ -144,14 +144,15 @@ fn process_name_from_pid(pid: u32) -> Option<String> {
     }
 }
 
-/// Enumerate all active Windows audio sessions on the default render device.
 pub fn enumerate_audio_apps() -> Vec<AudioAppInfo> {
     let _com = ComGuard::new();
     let mut map: HashMap<String, AudioAppInfo> = HashMap::new();
     let self_pid = std::process::id();
 
     unsafe {
-        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+        let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
             return Vec::new();
         };
         let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
@@ -207,12 +208,13 @@ pub fn enumerate_audio_apps() -> Vec<AudioAppInfo> {
     list
 }
 
-/// Enumerate all active Windows capture (microphone) endpoints.
 pub fn enumerate_microphones() -> Vec<MicDeviceInfo> {
     let _com = ComGuard::new();
     let mut out = Vec::new();
     unsafe {
-        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+        let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
             return out;
         };
         let Ok(collection) = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else {
@@ -244,10 +246,10 @@ pub fn enumerate_microphones() -> Vec<MicDeviceInfo> {
     out
 }
 
-/// Activate a WASAPI Process Loopback IAudioClient for a given PID and mode (Include or Exclude).
 fn activate_process_loopback(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> Result<IAudioClient, String> {
     unsafe {
-        let event = CreateEventW(None, false, false, None).map_err(|e| format!("CreateEvent: {e}"))?;
+        let event =
+            CreateEventW(None, false, false, None).map_err(|e| format!("CreateEvent: {e}"))?;
         let handler: IActivateAudioInterfaceCompletionHandler = ActivationHandler { event }.into();
 
         let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
@@ -313,7 +315,6 @@ fn activate_process_loopback(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> Result<IA
     }
 }
 
-/// Activate standard system-wide WASAPI loopback on the default render device.
 fn activate_system_loopback() -> Result<IAudioClient, String> {
     unsafe {
         let enumerator: IMMDeviceEnumerator =
@@ -328,7 +329,6 @@ fn activate_system_loopback() -> Result<IAudioClient, String> {
     }
 }
 
-/// Activate a Windows capture (mic) device by ID (or default if empty).
 fn activate_mic_device(device_id: &str) -> Result<IAudioClient, String> {
     unsafe {
         let enumerator: IMMDeviceEnumerator =
@@ -365,10 +365,10 @@ impl CaptureRing {
     }
 
     fn push_stereo(&mut self, data: &[f32]) {
-        // Bound latency strictly to <= 30 ms (6 frames = 1440 stereo pairs = 2880 floats)
         let max_len = FRAME_SAMPLES * 2 * 6;
         if self.samples.len() + data.len() > max_len {
-            let drop_count = (self.samples.len() + data.len()).saturating_sub(FRAME_SAMPLES * 2 * 2);
+            let drop_count =
+                (self.samples.len() + data.len()).saturating_sub(FRAME_SAMPLES * 2 * 2);
             let drop_even = drop_count & !1;
             let actual = drop_even.min(self.samples.len());
             self.samples.drain(..actual);
@@ -393,13 +393,107 @@ impl CaptureWorker {
     }
 }
 
+#[derive(Clone, Copy)]
 enum LoopbackKind {
     SystemAll,
     ExcludePid(u32),
     IncludePid(u32),
 }
 
-fn spawn_loopback_worker(kind: LoopbackKind, exe_key: String, gain: f32) -> CaptureWorker {
+struct CapturedFormat {
+    channels: usize,
+    sample_rate: u32,
+    is_float: bool,
+    bits_per_sample: u16,
+}
+
+/// Convert raw WASAPI buffer of arbitrary mix format (float32 or pcm16, N channels, any rate)
+/// into 48 kHz interleaved stereo f32.
+fn convert_to_48k_stereo(raw: *const u8, num_frames: usize, fmt: &CapturedFormat, out: &mut Vec<f32>) {
+    out.clear();
+    if raw.is_null() || num_frames == 0 {
+        return;
+    }
+
+    // Step 1: decode into stereo f32 at source sample rate
+    let mut stereo_src = Vec::<f32>::with_capacity(num_frames * 2);
+    let ch = fmt.channels.max(1);
+
+    unsafe {
+        if fmt.is_float && fmt.bits_per_sample == 32 {
+            let slice = std::slice::from_raw_parts(raw as *const f32, num_frames * ch);
+            for f in 0..num_frames {
+                let l = slice[f * ch];
+                let r = if ch >= 2 { slice[f * ch + 1] } else { l };
+                stereo_src.push(l);
+                stereo_src.push(r);
+            }
+        } else if !fmt.is_float && fmt.bits_per_sample == 16 {
+            let slice = std::slice::from_raw_parts(raw as *const i16, num_frames * ch);
+            for f in 0..num_frames {
+                let l = slice[f * ch] as f32 / 32768.0;
+                let r = if ch >= 2 {
+                    slice[f * ch + 1] as f32 / 32768.0
+                } else {
+                    l
+                };
+                stereo_src.push(l);
+                stereo_src.push(r);
+            }
+        } else {
+            out.resize(num_frames * 2, 0.0);
+            return;
+        }
+    }
+
+    // Step 2: fast linear resample only if device sample rate != 48000 Hz
+    if fmt.sample_rate == SAMPLE_RATE || fmt.sample_rate == 0 {
+        *out = stereo_src;
+        return;
+    }
+
+    let ratio = fmt.sample_rate as f64 / SAMPLE_RATE as f64;
+    let out_frames = ((num_frames as f64) / ratio).round().max(1.0) as usize;
+    out.reserve(out_frames * 2);
+    for i in 0..out_frames {
+        let pos = (i as f64) * ratio;
+        let idx = (pos as usize).min(num_frames - 1);
+        let next = (idx + 1).min(num_frames - 1);
+        let frac = (pos - idx as f64) as f32;
+        let l = stereo_src[idx * 2] * (1.0 - frac) + stereo_src[next * 2] * frac;
+        let r = stereo_src[idx * 2 + 1] * (1.0 - frac) + stereo_src[next * 2 + 1] * frac;
+        out.push(l);
+        out.push(r);
+    }
+}
+
+fn inspect_wfex(ptr: *const WAVEFORMATEX) -> CapturedFormat {
+    unsafe {
+        let w = &*ptr;
+        let is_float = if w.wFormatTag == WAVE_FORMAT_IEEE_FLOAT as u16 {
+            true
+        } else if w.wFormatTag == WAVE_FORMAT_EXTENSIBLE_TAG && w.cbSize >= 22 {
+            let ext = &*(ptr as *const WAVEFORMATEXTENSIBLE);
+            // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {00000003-0000-0010-8000-00aa00389b71}
+            ext.SubFormat.data1 == 3
+        } else {
+            false
+        };
+        CapturedFormat {
+            channels: w.nChannels as usize,
+            sample_rate: w.nSamplesPerSec,
+            is_float,
+            bits_per_sample: w.wBitsPerSample,
+        }
+    }
+}
+
+fn spawn_loopback_worker(
+    kind: LoopbackKind,
+    exe_key: String,
+    gain: f32,
+    state: Arc<SharedState>,
+) -> CaptureWorker {
     let stop = Arc::new(AtomicBool::new(false));
     let ring = Arc::new(Mutex::new(CaptureRing::new(gain)));
 
@@ -410,55 +504,160 @@ fn spawn_loopback_worker(kind: LoopbackKind, exe_key: String, gain: f32) -> Capt
         let _com = ComGuard::new();
         let _mm = ProAudioGuard::enter();
 
-        let client_res = match kind {
-            LoopbackKind::SystemAll => activate_system_loopback(),
+        let (client, is_process_loopback) = match kind {
+            LoopbackKind::SystemAll => match activate_system_loopback() {
+                Ok(c) => (c, false),
+                Err(e) => {
+                    state.set_last_error(format!("SystemLoopback activate failed: {e}"));
+                    return;
+                }
+            },
             LoopbackKind::ExcludePid(pid) => {
-                activate_process_loopback(pid, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE)
-                    .or_else(|_| activate_system_loopback())
+                match activate_process_loopback(
+                    pid,
+                    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                ) {
+                    Ok(c) => (c, true),
+                    Err(e) => {
+                        state.set_last_error(format!("ExcludePid fallback to System: {e}"));
+                        match activate_system_loopback() {
+                            Ok(c) => (c, false),
+                            Err(_) => return,
+                        }
+                    }
+                }
             }
             LoopbackKind::IncludePid(pid) => {
-                activate_process_loopback(pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)
+                match activate_process_loopback(
+                    pid,
+                    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                ) {
+                    Ok(c) => (c, true),
+                    Err(e) => {
+                        state.set_last_error(format!("IncludePid({pid}) failed: {e}"));
+                        return;
+                    }
+                }
             }
         };
 
-        let Ok(client) = client_res else {
-            return;
-        };
-
-        let wfex = build_float_wfex(2);
-        let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
-            | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        let wfex_48k = build_float_wfex(2);
 
         unsafe {
-            // 20 ms shared buffer
-            if client
-                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200_000, 0, &wfex, None)
-                .is_err()
-            {
-                return;
-            }
-            let Ok(event) = CreateEventW(None, false, false, None) else {
-                return;
+            // IMPORTANT: Standard Windows render loopback does NOT reliably support EVENTCALLBACK!
+            // Always initialize SystemLoopback in polling mode; ProcessLoopback supports EVENTCALLBACK.
+            let mut use_event = false;
+            let mut cap_fmt = CapturedFormat {
+                channels: 2,
+                sample_rate: SAMPLE_RATE,
+                is_float: true,
+                bits_per_sample: 32,
             };
-            if client.SetEventHandle(event).is_err() {
-                let _ = CloseHandle(event);
+
+            let init_ok = if is_process_loopback {
+                // Process loopback natively accepts 48kHz float32 stereo + EVENTCALLBACK
+                let f1 = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+                if client
+                    .Initialize(AUDCLNT_SHAREMODE_SHARED, f1, 200_000, 0, &wfex_48k, None)
+                    .is_ok()
+                {
+                    use_event = true;
+                    true
+                } else {
+                    // Fallback: polling mode on process loopback
+                    client
+                        .Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            AUDCLNT_STREAMFLAGS_LOOPBACK,
+                            200_000,
+                            0,
+                            &wfex_48k,
+                            None,
+                        )
+                        .is_ok()
+                }
+            } else {
+                // Standard System Loopback:
+                // 1) Try AUTOCONVERTPCM to 48kHz float32 stereo (polling mode - rock solid!)
+                let f_auto = AUDCLNT_STREAMFLAGS_LOOPBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                if client
+                    .Initialize(AUDCLNT_SHAREMODE_SHARED, f_auto, 200_000, 0, &wfex_48k, None)
+                    .is_ok()
+                {
+                    true
+                } else if let Ok(mix_ptr) = client.GetMixFormat() {
+                    // 2) Universal fallback: exact native device mix format + inline conversion
+                    cap_fmt = inspect_wfex(mix_ptr);
+                    let ok = client
+                        .Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            AUDCLNT_STREAMFLAGS_LOOPBACK,
+                            200_000,
+                            0,
+                            mix_ptr,
+                            None,
+                        )
+                        .is_ok();
+                    CoTaskMemFree(Some(mix_ptr as *const _));
+                    ok
+                } else {
+                    false
+                }
+            };
+
+            if !init_ok {
+                state.set_last_error("WASAPI Loopback Initialize failed on active audio device");
                 return;
             }
+
+            let event = if use_event {
+                match CreateEventW(None, false, false, None) {
+                    Ok(ev) => {
+                        if client.SetEventHandle(ev).is_err() {
+                            let _ = CloseHandle(ev);
+                            use_event = false;
+                            HANDLE(std::ptr::null_mut())
+                        } else {
+                            ev
+                        }
+                    }
+                    Err(_) => {
+                        use_event = false;
+                        HANDLE(std::ptr::null_mut())
+                    }
+                }
+            } else {
+                HANDLE(std::ptr::null_mut())
+            };
+
             let Ok(cap) = client.GetService::<IAudioCaptureClient>() else {
-                let _ = CloseHandle(event);
+                if use_event {
+                    let _ = CloseHandle(event);
+                }
+                state.set_last_error("GetService<IAudioCaptureClient> failed");
                 return;
             };
             if client.Start().is_err() {
-                let _ = CloseHandle(event);
+                if use_event {
+                    let _ = CloseHandle(event);
+                }
+                state.set_last_error("IAudioClient::Start failed");
                 return;
             }
+
+            // Clear previous errors once capture is actively running
+            state.set_last_error("");
 
             let mut temp = Vec::<f32>::with_capacity(2048);
 
             while !stop_c.load(Ordering::Relaxed) {
-                let _ = WaitForSingleObject(event, 15);
+                if use_event {
+                    let _ = WaitForSingleObject(event, 10);
+                } else {
+                    thread::sleep(Duration::from_millis(3));
+                }
                 if stop_c.load(Ordering::Relaxed) {
                     break;
                 }
@@ -476,18 +675,27 @@ fn spawn_loopback_worker(kind: LoopbackKind, exe_key: String, gain: f32) -> Capt
                     {
                         break;
                     }
-                    let floats = (num_frames as usize) * 2;
-                    temp.clear();
                     if (buf_flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || ptr.is_null() {
-                        temp.resize(floats, 0.0);
+                        let out_frames = if cap_fmt.sample_rate == SAMPLE_RATE
+                            || cap_fmt.sample_rate == 0
+                        {
+                            num_frames as usize
+                        } else {
+                            ((num_frames as f64) * (SAMPLE_RATE as f64)
+                                / (cap_fmt.sample_rate as f64))
+                                .round() as usize
+                        };
+                        temp.clear();
+                        temp.resize(out_frames * 2, 0.0);
                     } else {
-                        let slice = std::slice::from_raw_parts(ptr as *const f32, floats);
-                        temp.extend_from_slice(slice);
+                        convert_to_48k_stereo(ptr, num_frames as usize, &cap_fmt, &mut temp);
                     }
                     let _ = cap.ReleaseBuffer(num_frames);
 
-                    if let Ok(mut r) = ring_c.lock() {
-                        r.push_stereo(&temp);
+                    if !temp.is_empty() {
+                        if let Ok(mut r) = ring_c.lock() {
+                            r.push_stereo(&temp);
+                        }
                     }
                     if pkt_len == 0 {
                         break;
@@ -496,7 +704,9 @@ fn spawn_loopback_worker(kind: LoopbackKind, exe_key: String, gain: f32) -> Capt
             }
 
             let _ = client.Stop();
-            let _ = CloseHandle(event);
+            if use_event {
+                let _ = CloseHandle(event);
+            }
         }
     });
 
@@ -508,9 +718,7 @@ fn spawn_loopback_worker(kind: LoopbackKind, exe_key: String, gain: f32) -> Capt
     }
 }
 
-/// Start the background audio engine (App scanner + Game/App Audio Sender + Mic Audio Sender).
 pub fn start_audio_engine(state: Arc<SharedState>) {
-    // 1. Periodic App & Mic Scanner thread (every 1.5s, minimal CPU)
     {
         let st = state.clone();
         thread::spawn(move || loop {
@@ -526,7 +734,6 @@ pub fn start_audio_engine(state: Arc<SharedState>) {
         });
     }
 
-    // 2. Game / Per-App Audio Master Mixer & UDP Sender thread
     {
         let st = state.clone();
         thread::spawn(move || {
@@ -534,7 +741,6 @@ pub fn start_audio_engine(state: Arc<SharedState>) {
         });
     }
 
-    // 3. Gaming PC Microphone Dedicated UDP Sender thread
     {
         let st = state.clone();
         thread::spawn(move || {
@@ -563,10 +769,9 @@ fn compute_topology(state: &SharedState) -> (ActiveTopology, String) {
             if cfg.blocked_apps.is_empty() {
                 return (
                     ActiveTopology::SystemAll,
-                    "All Desktop Audio (Zero-Overhead Loopback)".to_string(),
+                    "All Desktop Audio (48kHz Stereo Loopback)".to_string(),
                 );
             }
-            // Find active PIDs matching blocked apps
             let mut blocked_pids: Vec<u32> = Vec::new();
             let mut blocked_names: Vec<String> = Vec::new();
             for app in &apps {
@@ -589,7 +794,6 @@ fn compute_topology(state: &SharedState) -> (ActiveTopology, String) {
                     format!("All Except: {} (Native Exclude)", blocked_names.join(", ")),
                 );
             }
-            // 2+ blocked PIDs: include every active audio session NOT in blocked_apps
             let mut included: Vec<(u32, String)> = Vec::new();
             for app in &apps {
                 let k = app.exe_name.to_lowercase();
@@ -630,21 +834,72 @@ fn compute_topology(state: &SharedState) -> (ActiveTopology, String) {
     }
 }
 
+fn bind_sender_socket(preferred_port: u16) -> Option<UdpSocket> {
+    let sock = UdpSocket::bind(("0.0.0.0", preferred_port))
+        .or_else(|_| UdpSocket::bind("0.0.0.0:0"))
+        .ok()?;
+    let _ = sock.set_nonblocking(true);
+    Some(sock)
+}
+
+/// Drain any incoming "LAUH" OBS heartbeat packets so we can reply right back
+/// through Windows Public Firewall (just like Moonlight).
+fn poll_obs_heartbeats(sock: &UdpSocket, peer: &mut Option<(SocketAddr, Instant)>) {
+    let mut rx = [0u8; 32];
+    while let Ok((n, src)) = sock.recv_from(&mut rx) {
+        if is_hello_packet(&rx[..n]) {
+            *peer = Some((src, Instant::now()));
+        }
+    }
+    if let Some((_, ts)) = peer {
+        if ts.elapsed() > Duration::from_secs(12) {
+            *peer = None;
+        }
+    }
+}
+
+fn send_to_targets(
+    sock: &UdpSocket,
+    buf: &[u8],
+    target_ip: &str,
+    port: u16,
+    obs_peer: Option<(SocketAddr, Instant)>,
+) -> bool {
+    let mut sent = false;
+    if let Some((peer_addr, _)) = obs_peer {
+        if sock.send_to(buf, peer_addr).is_ok() {
+            sent = true;
+        }
+        // Avoid duplicate packet if manual target_ip matches the discovered OBS peer
+        let manual = format!("{}:{port}", target_ip.trim());
+        if manual != peer_addr.to_string() {
+            let _ = sock.send_to(buf, &manual);
+        }
+    } else if !target_ip.trim().is_empty() {
+        let manual = format!("{}:{port}", target_ip.trim());
+        if sock.send_to(buf, &manual).is_ok() {
+            sent = true;
+        }
+    }
+    sent
+}
+
 fn run_game_sender_loop(state: Arc<SharedState>) {
     unsafe {
         timeBeginPeriod(1);
     }
     let _mm = ProAudioGuard::enter();
 
-    let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+    let mut bound_port = state.config.lock().unwrap().game_port;
+    let Some(mut socket) = bind_sender_socket(bound_port) else {
         state.set_status("UDP bind error");
         return;
     };
-    let _ = socket.set_nonblocking(true);
 
     let mut workers: Vec<CaptureWorker> = Vec::new();
     let mut active_topo = ActiveTopology::Idle;
     let mut last_topo_check = Instant::now() - Duration::from_secs(5);
+    let mut obs_peer: Option<(SocketAddr, Instant)> = None;
 
     let mut seq: u32 = 0;
     let mut mix_buf = vec![0.0f32; FRAME_SAMPLES * 2];
@@ -652,10 +907,18 @@ fn run_game_sender_loop(state: Arc<SharedState>) {
     let mut prev_payload = Vec::<u8>::with_capacity(FRAME_SAMPLES * 4);
     let mut fec_buf = Vec::<u8>::with_capacity(HEADER_SIZE + FRAME_SAMPLES * 4);
 
-    let frame_dur = Duration::from_micros(5000); // exact 5.0 ms (240 samples @ 48 kHz)
+    let frame_dur = Duration::from_micros(5000);
     let mut next_tick = Instant::now();
 
     loop {
+        poll_obs_heartbeats(&socket, &mut obs_peer);
+        if let Some((addr, _)) = obs_peer {
+            state.set_obs_peer(format!("Connected (OBS Handshake): {addr}"));
+        } else {
+            let tip = state.config.lock().unwrap().target_ip.clone();
+            state.set_obs_peer(format!("Direct UDP Push -> {tip}"));
+        }
+
         if !state.streaming.load(Ordering::Relaxed) {
             if !workers.is_empty() {
                 for w in workers.drain(..) {
@@ -670,7 +933,14 @@ fn run_game_sender_loop(state: Arc<SharedState>) {
             continue;
         }
 
-        // Rebuild WASAPI workers if topology or config changed (checked every 1.2s or immediately on dirty flag)
+        let cur_port = state.config.lock().unwrap().game_port;
+        if cur_port != bound_port {
+            if let Some(s) = bind_sender_socket(cur_port) {
+                socket = s;
+                bound_port = cur_port;
+            }
+        }
+
         let dirty = state.config_dirty.swap(false, Ordering::Relaxed);
         if dirty || last_topo_check.elapsed() >= Duration::from_millis(1200) {
             last_topo_check = Instant::now();
@@ -689,6 +959,7 @@ fn run_game_sender_loop(state: Arc<SharedState>) {
                             LoopbackKind::SystemAll,
                             String::new(),
                             1.0,
+                            state.clone(),
                         ));
                     }
                     ActiveTopology::ExcludeSingle(pid) => {
@@ -696,6 +967,7 @@ fn run_game_sender_loop(state: Arc<SharedState>) {
                             LoopbackKind::ExcludePid(*pid),
                             String::new(),
                             1.0,
+                            state.clone(),
                         ));
                     }
                     ActiveTopology::IncludePids(pids) => {
@@ -705,13 +977,13 @@ fn run_game_sender_loop(state: Arc<SharedState>) {
                                 LoopbackKind::IncludePid(*pid),
                                 exe_key.clone(),
                                 g,
+                                state.clone(),
                             ));
                         }
                     }
                 }
                 active_topo = new_topo;
             } else {
-                // Live-update per-app volumes without restarting capture threads
                 let app_vols = state.config.lock().unwrap().app_volumes.clone();
                 for w in &workers {
                     if !w.exe_key.is_empty() {
@@ -724,7 +996,6 @@ fn run_game_sender_loop(state: Arc<SharedState>) {
             }
         }
 
-        // Sleep precisely until next 5 ms frame boundary
         next_tick += frame_dur;
         let now = Instant::now();
         if next_tick > now {
@@ -755,7 +1026,6 @@ fn run_game_sender_loop(state: Arc<SharedState>) {
             continue;
         }
 
-        // Sum 240 stereo samples from all active capture rings
         mix_buf.fill(0.0);
         for w in &workers {
             if let Ok(mut r) = w.ring.lock() {
@@ -769,7 +1039,6 @@ fn run_game_sender_loop(state: Arc<SharedState>) {
             }
         }
 
-        // Apply master game volume + soft-clip + peak metering
         let mut peak = 0.0f32;
         for s in &mut mix_buf {
             let v = (*s * game_vol).clamp(-1.0, 1.0);
@@ -781,14 +1050,11 @@ fn run_game_sender_loop(state: Arc<SharedState>) {
         }
         state.set_game_peak(peak);
 
-        // Encode & send UDP packet
         encode_pcm_packet(STREAM_GAME, 2, seq, &mix_buf, &mut pkt_buf);
-        let dest = format!("{}:{}", target_ip.trim(), game_port);
-        if socket.send_to(&pkt_buf, &dest).is_ok() {
+        if send_to_targets(&socket, &pkt_buf, &target_ip, game_port, obs_peer) {
             state.game_packets_sent.fetch_add(1, Ordering::Relaxed);
         }
 
-        // Optional XOR-2 FEC parity packet on every odd seq
         if fec {
             if (seq & 1) == 0 {
                 prev_payload.clear();
@@ -802,7 +1068,7 @@ fn run_game_sender_loop(state: Arc<SharedState>) {
                     &pkt_buf[HEADER_SIZE..],
                     &mut fec_buf,
                 );
-                let _ = socket.send_to(&fec_buf, &dest);
+                let _ = send_to_targets(&socket, &fec_buf, &target_ip, game_port, obs_peer);
             }
         }
 
@@ -819,11 +1085,12 @@ fn run_mic_sender_loop(state: Arc<SharedState>) {
     let _com = ComGuard::new();
     let _mm = ProAudioGuard::enter();
 
-    let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+    let mut bound_port = state.config.lock().unwrap().mic_port;
+    let Some(mut socket) = bind_sender_socket(bound_port) else {
         return;
     };
-    let _ = socket.set_nonblocking(true);
 
+    let mut obs_peer: Option<(SocketAddr, Instant)> = None;
     let mut seq: u32 = 0;
     let mut fifo = VecDeque::<f32>::with_capacity(FRAME_SAMPLES * 8);
     let mut frame = vec![0.0f32; FRAME_SAMPLES];
@@ -832,16 +1099,24 @@ fn run_mic_sender_loop(state: Arc<SharedState>) {
     let mut fec_buf = Vec::<u8>::with_capacity(HEADER_SIZE + FRAME_SAMPLES * 2);
 
     loop {
+        poll_obs_heartbeats(&socket, &mut obs_peer);
+
         if !state.streaming.load(Ordering::Relaxed) {
             state.set_mic_peak(0.0);
             thread::sleep(Duration::from_millis(50));
             continue;
         }
 
-        let (mic_enabled, selected_dev) = {
+        let (mic_enabled, selected_dev, mic_port_cfg) = {
             let c = state.config.lock().unwrap();
-            (c.mic_enabled, c.mic_device_id.clone())
+            (c.mic_enabled, c.mic_device_id.clone(), c.mic_port)
         };
+        if mic_port_cfg != bound_port {
+            if let Some(s) = bind_sender_socket(mic_port_cfg) {
+                socket = s;
+                bound_port = mic_port_cfg;
+            }
+        }
         if !mic_enabled {
             state.set_mic_peak(0.0);
             thread::sleep(Duration::from_millis(50));
@@ -853,7 +1128,7 @@ fn run_mic_sender_loop(state: Arc<SharedState>) {
             continue;
         };
 
-        let wfex = build_float_wfex(1); // 48 kHz Mono float32 (auto-converted cleanly by Windows)
+        let wfex = build_float_wfex(1);
         let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
@@ -889,6 +1164,8 @@ fn run_mic_sender_loop(state: Arc<SharedState>) {
             fifo.clear();
 
             while state.streaming.load(Ordering::Relaxed) {
+                poll_obs_heartbeats(&socket, &mut obs_peer);
+
                 let (enabled_now, dev_now, target_ip, mic_port, gain_db, fec) = {
                     let c = state.config.lock().unwrap();
                     (
@@ -900,11 +1177,11 @@ fn run_mic_sender_loop(state: Arc<SharedState>) {
                         c.fec_enabled,
                     )
                 };
-                if !enabled_now || dev_now != selected_dev {
+                if !enabled_now || dev_now != selected_dev || mic_port != bound_port {
                     break;
                 }
 
-                let _ = WaitForSingleObject(event, 20);
+                let _ = WaitForSingleObject(event, 15);
                 let gain = 10.0f32.powf(gain_db / 20.0);
 
                 loop {
@@ -938,7 +1215,6 @@ fn run_mic_sender_loop(state: Arc<SharedState>) {
                     }
                 }
 
-                let dest = format!("{}:{}", target_ip.trim(), mic_port);
                 while fifo.len() >= FRAME_SAMPLES {
                     let mut peak = 0.0f32;
                     for slot in &mut frame {
@@ -952,7 +1228,7 @@ fn run_mic_sender_loop(state: Arc<SharedState>) {
                     state.set_mic_peak(peak);
 
                     encode_pcm_packet(STREAM_MIC, 1, seq, &frame, &mut pkt_buf);
-                    if socket.send_to(&pkt_buf, &dest).is_ok() {
+                    if send_to_targets(&socket, &pkt_buf, &target_ip, mic_port, obs_peer) {
                         state.mic_packets_sent.fetch_add(1, Ordering::Relaxed);
                     }
                     if fec {
@@ -968,7 +1244,8 @@ fn run_mic_sender_loop(state: Arc<SharedState>) {
                                 &pkt_buf[HEADER_SIZE..],
                                 &mut fec_buf,
                             );
-                            let _ = socket.send_to(&fec_buf, &dest);
+                            let _ =
+                                send_to_targets(&socket, &fec_buf, &target_ip, mic_port, obs_peer);
                         }
                     }
                     seq = seq.wrapping_add(1);
