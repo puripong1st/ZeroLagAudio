@@ -1,0 +1,12 @@
+[package]
+name = "lan-audio-obs"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "lan_audio_obs"
+crate-type = ["cdylib"]
+
+[dependencies]
+lan-audio-proto = { path = "../lan-audio-proto" }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }

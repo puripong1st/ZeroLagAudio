@@ -1,0 +1,45 @@
+name: Build and Release ZeroLagAudio
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binaries
+        run: cargo build --release
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME -match '^v') { $env:GITHUB_REF_NAME } else { 'v1.0.0' }
+          New-Item -ItemType Directory -Force -Path dist, bundle | Out-Null
+          Copy-Item target/release/ZeroLagSender.exe dist/ZeroLagSender.exe
+          Copy-Item target/release/lan_audio_obs.dll dist/lan-audio-obs.dll
+          Copy-Item dist/ZeroLagSender.exe bundle/ZeroLagSender.exe
+          Copy-Item dist/lan-audio-obs.dll bundle/lan-audio-obs.dll
+          Copy-Item Install-OBS-Plugin.bat, Allow-Firewall-OBS-Laptop.bat, Allow-Firewall-GamingPC.bat, README.md, LICENSE bundle/
+          Compress-Archive -Path bundle/* -DestinationPath "dist/ZeroLagAudio-$tag-Windows-x64.zip" -Force
+
+      - name: Upload GitHub Release Assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/ZeroLagAudio-*.zip
+            dist/ZeroLagSender.exe
+            dist/lan-audio-obs.dll
+          generate_release_notes: true

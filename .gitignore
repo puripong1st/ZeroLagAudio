@@ -1,0 +1,20 @@
+# Rust build artifacts (large generated files — compiled locally or via GitHub Actions)
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local prebuilt distribution output (published to GitHub Releases instead of git history)
+/dist/
+/release-assets/
+
+# Personal runtime config (contains local LAN IP & personal app blocklist)
+ZeroLagSender.json
+*.bak
+*.log
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
